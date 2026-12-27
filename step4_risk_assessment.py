@@ -1,19 +1,31 @@
 """
-STEP 4 — Risk Assessment
+STEP 4 — Risk Assessment (v2: legitimacy risk)
 Journal Recommendation System
 
-What this script does:
-  - Takes the top candidate journals from Step 3
-  - Scores each journal across 5 risk dimensions
-  - Produces a risk_score (0–100) and risk_level (Low / Medium / High)
-  - Journals with high risk are flagged before ranking
+What "risk" means here
+  Risk answers ONE question: "could submitting to this journal go wrong because the journal may be
+  discontinued, unverifiable or not a sound venue?"  It is deliberately NOT a measure of prestige.
+  Every journal in the dataset is already indexed (SCImago/Scopus), so most journals are Low risk.
+  A small journal in a small field is not risky; a journal that stopped being indexed is.
 
-Risk Dimensions:
-  1. Citation Impact   — SJR and Citations/Doc
-  2. Academic Standing — H-index
-  3. Longevity         — how many years the journal has been indexed
-  4. Publisher Trust   — known reputable publishers vs unknown
-  5. Domain Match      — does the journal's area match the abstract's domain?
+  Prestige / visibility (SJR, H-index, years indexed) is still computed and shown as "credibility
+  signals" on each card, but it no longer decides the Low / Medium / High label.
+
+Risk flags (points add up; 0 = no flags)
+  +60  title marked "(discontinued)"
+  +40  no index coverage since 3+ years before the latest data year
+  +15  coverage ends 2 years before the latest data year (may have stopped)
+  +20  no SJR ranking at all (new or unranked)
+  +15  publisher could not be identified
+  +15  10+ years in the index with an H-index below 5
+  +10  under 3 years in the index
+  +10  unrecognised publisher AND weakest quartile (Q4 / unranked)
+
+  Low <= 15   |   Medium 16-40   |   High > 40   (High journals are hidden from recommendations)
+
+Output columns (same names as before so the rest of the app is unchanged):
+  risk_score, risk_level, penalty_sjr, penalty_h_index, penalty_longevity, penalty_publisher,
+  penalty_domain  (the last five are informational only)   + NEW: risk_flags, publisher_standing
 """
 
 import pandas as pd
@@ -22,20 +34,75 @@ import re
 from step3b_bert_rerank import tokenize
 
 
-# ── Trusted publisher list (based on dataset's top publishers) ────────────────
-TRUSTED_PUBLISHERS = {
-    "elsevier", "springer", "wiley", "taylor", "francis", "sage", "oxford",
-    "cambridge", "nature", "ieee", "acm", "aps", "bmc", "hindawi", "karger",
-    "thieme", "lippincott", "wolters", "kluwer", "biomed", "frontiers",
-    "pubmed", "royal", "american", "national", "lancet", "bmj", "cell",
-    "plos", "mdpi", "walter", "gruyter", "brill", "emerald", "informa",
-    "de gruyter", "massachusetts", "rutgers", "johns hopkins", "mit press"
-}
+# ── Publisher standing ───────────────────────────────────────────────────────
+# Four levels:
+#   major         large established scholarly publisher (known families, or data-driven: 30+ journals in
+#                 the index and at least a quarter of them Q1/Q2)
+#   institutional a university, society, association, institute, press, academy ...
+#   other         anything else that is identifiable
+#   unknown       "Unknown Publisher"
+# Matching uses whole words, so "Macmillan" no longer counts as "ACM" and "International" is not "national".
+_MAJOR_FAMILIES = re.compile("|".join([
+    r"elsevier", r"academic press", r"saunders", r"churchill livingstone", r"pergamon", r"mosby", r"cell press",
+    r"springer", r"palgrave", r"macmillan", r"\bnature\b", r"biomed central", r"\bbmc\b",
+    r"wiley", r"blackwell", r"taylor (and|&) francis", r"routledge", r"psychology press", r"\bcrc press",
+    r"\bsage\b", r"oxford university press", r"cambridge university press",
+    r"institute of electrical and electronics engineers", r"\bieee\b", r"association for computing machinery", r"\bacm\b",
+    r"american chemical society", r"american physical society", r"american institute of physics", r"\baip\b",
+    r"american mathematical society", r"american medical association", r"american psychological association",
+    r"institute of physics", r"\biop\b", r"royal society", r"\bspie\b", r"\bsiam\b", r"\bbmj\b", r"\blancet\b",
+    r"\bplos\b", r"public library of science", r"de gruyter", r"wolters kluwer", r"lippincott", r"\bkarger\b",
+    r"\bthieme\b", r"\bbrill\b", r"\bemerald\b",
+]), re.I)
+_INSTITUTIONAL = re.compile(
+    r"\b(universit\w*|universidad\w*|universidade|college|institut\w*|academy|academia|akademi\w*|society|societ\w+|"
+    r"association|asociaci\w+|foundation|ministry|museum|council|press|school|hospital|research cent\w+|centre|center|"
+    r"federation|union|committee|observatory|polytechnic|faculty)\b", re.I)
+
+_STATS = {"loaded": False, "major": set(), "index_year": 2025}
+
+
+def _year_span(coverage) -> tuple:
+    yrs = [int(y) for y in re.findall(r"(?:19|20)\d{2}", str(coverage))]
+    return (min(yrs), max(yrs)) if yrs else (0, 0)
+
+
+def _load_stats():
+    """One-time statistics from the full journal table: which publishers are large and established,
+    and what the latest data year is. Falls back to sensible defaults if the CSV is not found."""
+    if _STATS["loaded"]:
+        return
+    _STATS["loaded"] = True
+    try:
+        t = pd.read_csv("journals_clean.csv", usecols=["Publisher", "SJR Best Quartile", "Coverage"])
+        t["Publisher"] = t["Publisher"].fillna("Unknown Publisher")
+        g = t.groupby("Publisher").agg(n=("Coverage", "size"),
+                                       q12=("SJR Best Quartile", lambda q: q.isin(["Q1", "Q2"]).mean()))
+        _STATS["major"] = set(g[(g.n >= 30) & (g.q12 >= 0.25)].index)
+        last = t["Coverage"].apply(lambda c: _year_span(c)[1])
+        last = last[last > 0]
+        if len(last):
+            _STATS["index_year"] = int(last.mode().iloc[0])
+    except Exception:
+        pass
+
+
+def publisher_standing(publisher: str) -> str:
+    """'major' | 'institutional' | 'other' | 'unknown'"""
+    _load_stats()
+    pub = str(publisher or "").strip()
+    if not pub or pub == "Unknown Publisher" or pub.lower() == "nan":
+        return "unknown"
+    if _MAJOR_FAMILIES.search(pub) or pub in _STATS["major"]:
+        return "major"
+    if _INSTITUTIONAL.search(pub):
+        return "institutional"
+    return "other"
 
 
 def publisher_is_trusted(publisher: str) -> bool:
-    pub = publisher.lower()
-    return any(keyword in pub for keyword in TRUSTED_PUBLISHERS)
+    """Backward-compatible helper: True for major or institutional publishers."""
+    return publisher_standing(publisher) in ("major", "institutional")
 
 
 def coverage_years(coverage: str) -> int:
@@ -178,91 +245,73 @@ def domain_match_score(abstract_tokens: list, journal_areas: str) -> float:
     return len(matching_domains) / len(detected_domains)
 
 
-def compute_risk(row: pd.Series, abstract_tokens: list[str]) -> dict:
+def compute_risk(row: pd.Series, abstract_tokens: list) -> dict:
     """
-    Computes a risk score for a single journal.
-
-    Scoring logic (lower penalty = safer journal):
-      - Each dimension contributes 0–20 penalty points
-      - Total risk_score = sum of penalties (0 = safest, 100 = riskiest)
+    Legitimacy risk for one journal (see the module docstring).
+    The penalty_* values are informational "credibility signals"; only the flags below decide risk_level.
     """
-    penalties = {}
+    _load_stats()
+    index_year = _STATS["index_year"]
 
-    # ── 1. Citation Impact (SJR) ──────────────────────────────────────────
     sjr = float(row["SJR"])
-    if sjr == 0:
-        penalties["sjr"] = 20        # no SJR data → high risk
-    elif sjr < 0.177:
-        penalties["sjr"] = 15        # bottom 25%
-    elif sjr < 0.356:
-        penalties["sjr"] = 10        # 25–50th percentile
-    elif sjr < 0.745:
-        penalties["sjr"] = 5         # 50–75th percentile
-    else:
-        penalties["sjr"] = 0         # top 25%
-
-    # ── 2. H-index ────────────────────────────────────────────────────────
     h = int(row["H_index"])
-    if h < 5:
-        penalties["h_index"] = 20
-    elif h < 10:
-        penalties["h_index"] = 15
-    elif h < 25:
-        penalties["h_index"] = 10
-    elif h < 58:
-        penalties["h_index"] = 5
-    else:
-        penalties["h_index"] = 0
+    first, last = _year_span(row.get("Coverage"))
+    span = (last - first + 1) if last else 0
+    standing = publisher_standing(row["Publisher"])
+    quartile = str(row.get("Quartile", row.get("SJR Best Quartile", "")))
+    title = str(row.get("Title", "")).lower()
 
-    # ── 3. Longevity (Coverage years) ────────────────────────────────────
+    # ── Informational visibility signals (same scales as before; do NOT drive risk_level) ──
+    penalties = {}
+    penalties["sjr"] = 20 if sjr == 0 else 15 if sjr < 0.177 else 10 if sjr < 0.356 else 5 if sjr < 0.745 else 0
+    penalties["h_index"] = 20 if h < 5 else 15 if h < 10 else 10 if h < 25 else 5 if h < 58 else 0
     years = coverage_years(row["Coverage"])
-    if years < 3:
-        penalties["longevity"] = 20   # very new or barely indexed
-    elif years < 8:
-        penalties["longevity"] = 15
-    elif years < 17:
-        penalties["longevity"] = 10
-    elif years < 34:
-        penalties["longevity"] = 5
-    else:
-        penalties["longevity"] = 0
-
-    # ── 4. Publisher Trust ────────────────────────────────────────────────
-    if row["Publisher"] == "Unknown Publisher":
-        penalties["publisher"] = 20
-    elif publisher_is_trusted(row["Publisher"]):
-        penalties["publisher"] = 0
-    else:
-        penalties["publisher"] = 10   # known but not top-tier
-
-    # ── 5. Domain Match ───────────────────────────────────────────────────
+    penalties["longevity"] = 20 if years < 3 else 15 if years < 8 else 10 if years < 17 else 5 if years < 34 else 0
+    penalties["publisher"] = {"major": 0, "institutional": 0, "other": 10, "unknown": 20}[standing]
     dm = domain_match_score(abstract_tokens, row["Areas"])
-    if dm == 0:
-        penalties["domain"] = 20
-    elif dm < 0.05:
-        penalties["domain"] = 10
-    else:
-        penalties["domain"] = 0
+    penalties["domain"] = 20 if dm == 0 else 10 if dm < 0.05 else 0
 
-    risk_score = sum(penalties.values())
+    # ── Legitimacy flags (these decide the risk level) ──
+    points, flags = 0, []
+    if "(discontinued)" in title:
+        points += 60
+        flags.append("Marked as discontinued in the index")
+    if last and last <= index_year - 3:
+        points += 40
+        flags.append(f"No index coverage recorded since {last}")
+    elif last and last == index_year - 2:
+        points += 15
+        flags.append(f"Index coverage ends in {last} — it may have stopped")
+    if sjr == 0:
+        points += 20
+        flags.append("No SJR ranking yet (new or unranked journal)")
+    if standing == "unknown":
+        points += 15
+        flags.append("Publisher could not be identified")
+    if span >= 10 and h < 5:
+        points += 15
+        flags.append("10+ years in the index with very few citations")
+    if 0 < span < 3:
+        points += 10
+        flags.append("Less than 3 years in the index")
+    if standing == "other" and quartile in ("Q4", "Unranked"):
+        points += 10
+        flags.append("Unrecognised publisher and lowest quartile")
 
-    if risk_score <= 20:
-        risk_level = "Low"
-    elif risk_score <= 50:
-        risk_level = "Medium"
-    else:
-        risk_level = "High"
+    risk_score = min(points, 100)
+    risk_level = "Low" if risk_score <= 15 else ("Medium" if risk_score <= 40 else "High")
 
     return {
-        "risk_score":       risk_score,
-        "risk_level":       risk_level,
-        "penalty_sjr":      penalties["sjr"],
-        "penalty_h_index":  penalties["h_index"],
-        "penalty_longevity":penalties["longevity"],
-        "penalty_publisher":penalties["publisher"],
-        "penalty_domain":   penalties["domain"],
+        "risk_score":         risk_score,
+        "risk_level":         risk_level,
+        "risk_flags":         flags,
+        "publisher_standing": standing,
+        "penalty_sjr":        penalties["sjr"],
+        "penalty_h_index":    penalties["h_index"],
+        "penalty_longevity":  penalties["longevity"],
+        "penalty_publisher":  penalties["publisher"],
+        "penalty_domain":     penalties["domain"],
     }
-
 
 
 def compute_predatory_score(row: pd.Series) -> dict:
@@ -333,6 +382,13 @@ def compute_predatory_score(row: pd.Series) -> dict:
     if cov_years < 3 and sjr == 0 and h_index < 3:
         score += 10
         flags.append("⚠ Newly indexed journal with no citation record yet")
+
+    # A Q1 / Q2 journal ranks in the top half of its field by citations, so weak-standing signals
+    # (a small H-index in a small field, for example) are not evidence of predatory behaviour.
+    quartile = str(row.get("Quartile", row.get("SJR Best Quartile", "")))
+    if quartile in ("Q1", "Q2"):
+        score = min(score, 25)
+        flags = [] if score < 30 else flags
 
     # Cap at 100
     score = min(score, 100)

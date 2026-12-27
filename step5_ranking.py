@@ -29,6 +29,17 @@ W_SPEED     = 0.00   # speed signal (weeks_to_publish, inverted)
 # ─────────────────────────────────────────────────────────────────────────────
 
 
+# The real weights behind final_score. step7_explain.py reads this dict so the
+# explanation on every journal card always matches the scoring (weights sum to 1.0).
+SCORE_WEIGHTS = {
+    "relevance": 0.40,   # hybrid_norm  (BM25 + embeddings)
+    "safety":    0.25,   # risk_norm    (low risk = high)
+    "citation":  0.15,   # sjr_norm
+    "speed":     0.05,   # speed_norm
+    "subject":   0.15,   # domain_score (subject-area fit)
+}
+
+
 def load_resources():
     """
     Loads all resources needed at runtime:
@@ -118,14 +129,12 @@ def rank(results: pd.DataFrame, focus: str = "General / Best Fit",
         from step5d_domain_intent import apply_domain_intent_weighting
         results, _ = apply_domain_intent_weighting(results, abstract)
 
-    W_DOMAIN = 0.15   # start here
-
     results["final_score"] = (
-        0.40 * results["hybrid_norm"] +
-        0.25 * results["risk_norm"]   +
-        0.15 * results["sjr_norm"]    +
-        0.05 * results["speed_norm"]  +
-        W_DOMAIN * results["domain_score"]
+        SCORE_WEIGHTS["relevance"] * results["hybrid_norm"] +
+        SCORE_WEIGHTS["safety"]    * results["risk_norm"]   +
+        SCORE_WEIGHTS["citation"]  * results["sjr_norm"]    +
+        SCORE_WEIGHTS["speed"]     * results["speed_norm"]  +
+        SCORE_WEIGHTS["subject"]   * results["domain_score"]
     ).round(4)
 
     # ── Predatory penalty ─────────────────────────────────────────────────
